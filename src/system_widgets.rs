@@ -31,29 +31,54 @@ fn cpu_load(before:[u64;3],after:[u64;3])->Option<u64>{
     (elapsed>0).then(||elapsed.saturating_sub(idle)*100/elapsed)
 }
 
+pub struct Hardware {
+    pub cpu: String,
+    pub memory: String,
+    pub gpu: String,
+    pub download: String,
+    pub upload: String,
+    pub free_ram: String,
+}
+
 impl Monitor {
     pub fn new()->Self {Self{previous:None,network:None,gpu:None}}
 
-    pub fn read(&mut self)->String{
+    pub fn sample(&mut self)->Hardware{
         let mut times=[0;3];
         let mut memory=MemoryStatus{size:size_of::<MemoryStatus>() as u32,load:0,total:0,available:0,remaining:[0;5]};
         let base=times.as_mut_ptr();
         let cpu=if unsafe{GetSystemTimes(base,base.add(1),base.add(2))}!=0 {
             self.previous.replace(times).and_then(|before|cpu_load(before,times)).map(|p|format!("{p}%"))
         }else{None};
-        let ram=if unsafe{GlobalMemoryStatusEx(&mut memory)}!=0{format!("{}%",memory.load)}else{"Unavailable".into()};
+        let memory_available=unsafe{GlobalMemoryStatusEx(&mut memory)}!=0;
+        let ram=memory_available.then(||format!("{}%",memory.load));
+        let free_ram=memory_available.then(||format!("{:.1} GiB",memory.available as f64 / 1073741824.0));
         let network = network_totals().and_then(|totals| {
             let now = Instant::now();
             let (last, before) = self.network.replace((now,totals))?;
             let seconds = now.duration_since(last).as_secs_f64();
+            if seconds<=0.0 {return None;}
             let down = totals[0].checked_sub(before[0])? as f64 / seconds / 1024.0;
             let up = totals[1].checked_sub(before[1])? as f64 / seconds / 1024.0;
-            Some(format!("Down {down:.1} KiB/s    |    Up {up:.1} KiB/s"))
+            Some((format!("{down:.1} KiB/s"),format!("{up:.1} KiB/s")))
         });
         let gpu = self.gpu.get_or_insert_with(super::gpu::Gpu::open).as_ref()
             .and_then(super::gpu::Gpu::read).map(|load|format!("{load}%"));
-        let gpu = gpu.as_deref().unwrap_or("Unavailable");
-        format!("CPU {}    |    Memory {ram}    |    GPU {gpu}\n{}",cpu.as_deref().unwrap_or("Sampling"),network.as_deref().unwrap_or("Network sampling"))
+        let (download,upload)=network.unwrap_or_else(||("Sampling".into(),"Sampling".into()));
+        Hardware {
+            cpu:cpu.unwrap_or_else(||"Sampling".into()),
+            memory:ram.unwrap_or_else(||"Unavailable".into()),
+            gpu:gpu.unwrap_or_else(||"Unavailable".into()),
+            download,
+            upload,
+            free_ram:free_ram.unwrap_or_else(||"Unavailable".into()),
+        }
+    }
+
+    pub fn read(&mut self)->String{
+        let readings=self.sample();
+        format!("CPU {}    |    Memory {}    |    GPU {}\nDown {}    |    Up {}",
+            readings.cpu,readings.memory,readings.gpu,readings.download,readings.upload)
     }
 }
 

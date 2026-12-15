@@ -3,6 +3,7 @@ use cpal::traits::{DeviceTrait,HostTrait,StreamTrait};
 use std::{sync::{Arc,Mutex},time::{Instant,Duration}};
 mod media;
 mod artwork;
+mod island;
 mod catalog;
 mod gallery;
 mod system_widgets;
@@ -187,6 +188,37 @@ fn main(){
  let mut duration=0;
  let mut pending=Instant::now();
  control("STATIC","Settings save automatically",18,400,340,0);
+ let island_path=path.with_file_name("island.json");
+ let mut island_options=island::Options::import(&std::fs::read(&island_path).ok()
+     .and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default());
+ if smoke {
+     island_options.enabled=true;
+     island_options.mode=island::Mode::Click;
+     island_options.auto_hide=false;
+     island_options.calendar=true;
+     island_options.hardware=true;
+ }
+ let island_toggle=control("BUTTON","Dynamic Island",18,437,156,3);
+ let island_clock=control("BUTTON","Show clock",175,437,120,3);
+ let island_auto=control("BUTTON","Auto-hide",292,437,108,3);
+ let island_mode=CreateWindowExW(0,wide("COMBOBOX").as_ptr(),wide("").as_ptr(),0x50210003,
+     18,475,198,160,panel,0,0,0);
+ for name in ["Hover or click","Click only","Stay expanded"]{
+     SendMessageW(island_mode,0x143,0,wide(name).as_ptr() as isize);
+ }
+ let island_calendar=control("BUTTON","Calendar page",18,509,157,3);
+ let island_hardware=control("BUTTON","Hardware page",175,509,154,3);
+ let update_island_controls=|options:island::Options|{
+     for (handle,on) in [(island_toggle,options.enabled),(island_clock,options.clock),(island_auto,options.auto_hide),(island_calendar,options.calendar),(island_hardware,options.hardware)]{
+         SendMessageW(handle,0xf1,on as usize,0);
+     }
+     SendMessageW(island_mode,0x14e,options.mode.index(),0);
+ };
+ update_island_controls(island_options);
+ let mut island=None;
+ let mut island_media=island::Media::default();
+ let mut island_failed=false;
+ let mut island_smoke_stage=0;
  let layout_path=path.with_file_name("layout.json");
  let mut layout:[bool;8]=std::fs::read(&layout_path).ok().and_then(|b|serde_json::from_slice::<Vec<bool>>(&b).ok()).map(|v|std::array::from_fn(|i|v.get(i).copied().unwrap_or(i==0))).unwrap_or([true,false,false,false,false,false,false,false]);
  if smoke{layout=[true,true,true,true,true,true,true,true];}
@@ -266,6 +298,8 @@ fn main(){
  pending=Instant::now()+Duration::from_millis(750);
  }
  for t in times.try_iter(){
+ island_media.timeline=t;
+ island_media.revision=island_media.revision.wrapping_add(1);
  for controls in [buttons,player_buttons]{
  for (button,enabled) in controls.into_iter().zip(t.controls){EnableWindow(button,enabled as i32);}
  SetWindowTextW(controls[1],wide(if t.playing{"Pause"}else{"Play"}).as_ptr());
@@ -295,11 +329,16 @@ fn main(){
  if previous!=0 && previous!=cover_bitmap{DeleteObject(previous);}
  if cover_bitmap!=0{DeleteObject(cover_bitmap);}
  cover_bitmap=next;
+ island_media.bitmap=next;
+ island_media.revision=island_media.revision.wrapping_add(1);
  ShowWindow(cover,if next!=0{4}else{0});
  ShowWindow(missing_cover,if next==0{4}else{0});
  if smoke{std::fs::write("artwork-check.txt",if next!=0{"decoded"}else{"fallback"}).unwrap();}
  }
  for (title,artist) in updates.try_iter(){
+ island_media.title=title.clone();
+ island_media.artist=artist.clone();
+ island_media.revision=island_media.revision.wrapping_add(1);
  let name=if artist.is_empty(){title.clone()}else{format!("{title}   /   {artist}")};
  if smoke{std::fs::write("media-check.txt",if name.contains("unavailable"){"unavailable"}else if name.starts_with("No active"){"idle"}else{"active"}).unwrap();}
  track_name=name.clone();
@@ -316,8 +355,85 @@ fn main(){
  for (button,value) in toggles.iter().zip([flags[0],flags[6],flags[7],flags[8],flags[9],flags[10],flags[11],flags[12]]){SendMessageW(*button,0xf1,value as usize,0);}
  SendMessageW(zone_picker,0x14e,world_clock::index(v["worldtimeMode"].as_str().unwrap_or("UTC")),0);
  SendMessageW(clock_toggle,0xf1,flags[5] as usize,0);
+ island_options.idle_seconds=island::Options::import(&v).idle_seconds;
+ update_island_controls(island::Options::import(&v));
+ if !smoke {let _=island::Options::import(&v).save(&island_path);}
  SetWindowTextW(result,wide("Imported style, palette, sensitivity and visibility").as_ptr());
  }else{SetWindowTextW(result,wide("Could not read BarsDesktop settings").as_ptr());}
+ }
+ let new_island_options=island::Options{
+     enabled:checked(island_toggle),
+     clock:checked(island_clock),
+     auto_hide:checked(island_auto),
+     mode:island::Mode::from_index(SendMessageW(island_mode,0x147,0,0).max(0) as usize),
+     idle_seconds:island_options.idle_seconds,
+     calendar:checked(island_calendar),
+     hardware:checked(island_hardware),
+ };
+ if new_island_options!=island_options{
+     island_options=new_island_options;
+     island_failed=false;
+     if !smoke && island_options.save(&island_path).is_err(){
+         SetWindowTextW(result,wide("Could not save island preferences").as_ptr());
+     }
+ }
+ if island_options.enabled {
+     if !island_failed {
+         let window=island.get_or_insert_with(island::Island::open);
+         if let Some(window)=window {
+             let elapsed=start.elapsed().as_millis();
+             if smoke && island_smoke_stage==0 && elapsed>450 {
+                 window.smoke_click();
+                 island_smoke_stage=1;
+             }
+             let mut display_options=island_options;
+             if smoke && island_smoke_stage>=6 {
+                 display_options.auto_hide=true;
+             }
+             let drawn=window.tick(display_options,&island_media,&commands,smoke);
+             if smoke{
+                 match island_smoke_stage {
+                     1 if elapsed>1100=>{
+                         assert!(window.smoke_page(0));
+                         window.smoke_wheel(-120);
+                         island_smoke_stage=2;
+                     }
+                     2 if elapsed>1350=>{
+                         assert!(window.smoke_page(1));
+                         window.smoke_dot(2,3);
+                         island_smoke_stage=3;
+                     }
+                     3 if elapsed>1650=>{
+                         assert!(window.smoke_page(2));
+                         window.smoke_wheel(-120);
+                         island_smoke_stage=4;
+                     }
+                     4 if elapsed>1900=>{
+                         assert!(window.smoke_page(0));
+                         window.smoke_click();
+                         island_smoke_stage=5;
+                     }
+                     5 if elapsed>2400=>{
+                         assert!(window.smoke_compact());
+                         window.smoke_expire();
+                         island_smoke_stage=6;
+                     }
+                     6=>{
+                         assert!(window.smoke_hidden());
+                         island_smoke_stage=7;
+                     }
+                     _=>{}
+                 }
+             }
+             island_failed=!drawn;
+         }else{island_failed=true;}
+         if island_failed{
+             island=None;
+             SetWindowTextW(result,wide("Could not display Dynamic Island").as_ptr());
+         }
+     }
+ }else{
+     island=None;
  }
  gallery.update([toggles[0],toggles[1],toggles[2],toggles[3],clock_toggle,toggles[4],toggles[5],toggles[6],toggles[7]]);
  let selected=SendMessageW(zone_picker,0x147,0,0);
@@ -473,6 +589,8 @@ fn main(){
  DeleteObject(bmp);DeleteDC(back);ReleaseDC(w,dc);
  for b in brushes{DeleteObject(b);}
  if smoke{std::fs::write("modes.txt",visited.to_string()).unwrap();}
+ if smoke{assert_eq!(island_smoke_stage,7);}
+ drop(island);
  let previous=SendMessageW(cover,0x172,0,0);
  if previous!=0&&previous!=cover_bitmap{DeleteObject(previous);}
  if cover_bitmap!=0{DeleteObject(cover_bitmap);}

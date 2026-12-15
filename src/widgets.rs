@@ -21,12 +21,18 @@ pub fn progress(hour:u16,minute:u16)->String{
  assert_eq!(ids.len(),37);assert!(KEYS.iter().all(|key|ids.contains(key)));
 }
 
-pub fn calendar(year:u16,month:u16,today:u16,weekday:u16)->String {
+pub const MONTHS:[&str;12]=["January","February","March","April","May","June","July","August","September","October","November","December"];
+
+pub fn month_grid(year:u16,month:u16,today:u16,weekday:u16)->(u16,u16){
     let leap=year%4==0&&(year%100!=0||year%400==0);
     let days=[31,if leap{29}else{28},31,30,31,30,31,31,30,31,30,31][month as usize-1];
     let first=(weekday+7-(today-1)%7)%7;
-    let months=["January","February","March","April","May","June","July","August","September","October","November","December"];
-    let mut text=format!("{} {}\n Su  Mo  Tu  We  Th  Fr  Sa\n",months[month as usize-1],year);
+    (first,days)
+}
+
+pub fn calendar(year:u16,month:u16,today:u16,weekday:u16)->String {
+    let (first,days)=month_grid(year,month,today,weekday);
+    let mut text=format!("{} {}\n Su  Mo  Tu  We  Th  Fr  Sa\n",MONTHS[month as usize-1],year);
     for i in 0..first+days {
         if i<first {text.push_str("    ");}
         else {
@@ -40,6 +46,7 @@ pub fn calendar(year:u16,month:u16,today:u16,weekday:u16)->String {
 
 #[test]
 fn leap_calendar(){
+    assert_eq!(month_grid(2026,10,31,6).1,31);
     let february=calendar(2024,2,29,4);
     assert!(february.contains("[29]"));
     assert!(!calendar(2025,2,28,5).contains("29"));
