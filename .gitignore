@@ -1,0 +1,10 @@
+node_modules/
+target/
+*.exe
+*.scr
+*.dll
+*.log
+.env*
+*.pfx
+*.pem
+*.key
