@@ -86,6 +86,9 @@ pub struct Options {
     pub idle_seconds: u64,
     pub calendar: bool,
     pub hardware: bool,
+    pub timer: bool,
+    pub tasks: bool,
+    pub water: bool,
 }
 
 impl Options {
@@ -98,6 +101,9 @@ impl Options {
             clock:value["islandShowClock"].as_bool().unwrap_or(true),
             calendar:value["islandCalendar"].as_bool().unwrap_or(false),
             hardware:value["islandStats"].as_bool().unwrap_or(false),
+            timer:value["islandTimer"].as_bool().unwrap_or(false),
+            tasks:value["islandTasks"].as_bool().unwrap_or(false),
+            water:value["islandWater"].as_bool().unwrap_or(false),
             idle_seconds:value["islandTimeout"].as_u64().unwrap_or(5).clamp(2,30),
         }
     }
@@ -106,6 +112,7 @@ impl Options {
         let value=serde_json::json!({
             "islandEnabled":self.enabled,"islandMode":(["hover","click","fixed"][self.mode.index()]),
             "islandCalendar":self.calendar,"islandStats":self.hardware,
+            "islandTimer":self.timer,"islandTasks":self.tasks,"islandWater":self.water,
             "islandAutoHide":self.auto_hide,"islandShowClock":self.clock,"islandTimeout":self.idle_seconds
         });
         if let Some(directory)=path.parent(){std::fs::create_dir_all(directory)?;}
@@ -123,7 +130,7 @@ pub struct Media {
 }
 
 #[derive(Debug,PartialEq,Eq)]
-enum Action { Toggle, Transport(usize), Seek(i64), Ignore }
+enum Action { Toggle, Transport(usize), Seek(i64), Ignore, StartTimer, ResetTimer, Edit(productivity::Edit), Task(usize,bool), TaskPage(i32), Water(productivity::WaterChange) }
 
 fn click_at(expanded:bool,point:Point,timeline:media::Timeline)->Action {
     if !expanded {return Action::Toggle;}
@@ -138,10 +145,11 @@ fn click_at(expanded:bool,point:Point,timeline:media::Timeline)->Action {
 }
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-enum Page {#[default] Music, Calendar, Hardware}
+enum Page {#[default] Music, Calendar, Hardware, Tools, Tasks, Water}
 
 fn pages(options:Options)->impl Iterator<Item=Page>{
-    [Some(Page::Music),options.calendar.then_some(Page::Calendar),options.hardware.then_some(Page::Hardware)].into_iter().flatten()
+    [Some(Page::Music),options.calendar.then_some(Page::Calendar),options.hardware.then_some(Page::Hardware),
+      options.timer.then_some(Page::Tools),options.tasks.then_some(Page::Tasks),options.water.then_some(Page::Water)].into_iter().flatten()
 }
 
 struct HardwareView {
@@ -160,6 +168,9 @@ struct Frame {
     options:Options,
     page:Page,
     hardware_revision:u64,
+    productivity_revision:u64,
+    water_hour:Option<usize>,
+    task_page:usize,
 }
 
 pub struct Island {
@@ -180,6 +191,7 @@ pub struct Island {
     page:Page,
     wheel_remainder:i32,
     hardware:Option<HardwareView>,
+    task_page:usize,
 }
 
 impl Island {
@@ -210,15 +222,17 @@ impl Island {
             WHEEL.set(0);
             Some(Self{hwnd,buffer,bitmap,original_bitmap,title_font:font(18,600),
                 body_font:font(15,500),small_font:font(12,400),expanded:false,pinned:false,progress:0.,
-                shown:false,last_active:now,frame_time:now,last_frame:None,page:Page::Music,wheel_remainder:0,hardware:None})
+                shown:false,last_active:now,frame_time:now,last_frame:None,page:Page::Music,wheel_remainder:0,hardware:None,task_page:0})
         }
     }
 
-    pub fn tick(&mut self,options:Options,media:&Media,commands:&Sender<media::Command>,smoke:bool)->bool {
+    pub fn tick(&mut self,options:Options,media:&Media,commands:&Sender<media::Command>,tools:&mut productivity::Productivity,smoke:bool)->bool {
         let now=Instant::now();
         let pressed=CLICK.take();
         let wheel=WHEEL.take();
         let active_pages=pages(options).count();
+        let task_pages=tools.tasks().len().div_ceil(TASKS_PER_PAGE).max(1);
+        self.task_page=self.task_page.min(task_pages-1);
         if !pages(options).any(|page|page==self.page){self.page=Page::Music;}
         let interactive=self.expanded&&self.progress>=0.95;
         if interactive&&active_pages>1&&wheel!=0{
@@ -236,9 +250,15 @@ impl Island {
             if let Some(page)=dot {
                 self.page=page;
             }else if options.mode!=Mode::Fixed||self.expanded {
-                let action=if interactive&&self.page==Page::Music {
-                    click_at(true,point,media.timeline)
-                }else{Action::Toggle};
+                let action=if !interactive {Action::Toggle} else {
+                    match self.page {
+                        Page::Music=>click_at(true,point,media.timeline),
+                        Page::Tools=>tool_click(point),
+                        Page::Tasks=>task_click(point,self.task_page,tools.tasks().len()),
+                        Page::Water=>water_click(point),
+                        _=>Action::Toggle,
+                    }
+                };
                 match action {
                     Action::Toggle => {
                         self.expanded=!self.expanded;
@@ -246,6 +266,14 @@ impl Island {
                     }
                     Action::Transport(index) if !smoke => {let _=commands.send(media::Command::Transport(index));}
                     Action::Seek(step) if !smoke => {let _=commands.send(media::Command::Seek(step));}
+                    Action::StartTimer=>tools.start(now),
+                    Action::ResetTimer=>tools.reset(),
+                    Action::Edit(kind)=>tools.edit(kind),
+                    Action::Task(index,remove)=>tools.change_task(index,remove),
+                    Action::Water(action)=>tools.change_water(action),
+                    Action::TaskPage(delta)=>{
+                        self.task_page=(self.task_page as i32+delta).clamp(0,task_pages as i32-1) as usize;
+                    }
                     _=>{}
                 }
             }
@@ -262,10 +290,11 @@ impl Island {
             &&(top..top+if self.expanded||self.progress>0.{HEIGHT}else{COMPACT.1}).contains(&pointer.y);
         let reveal=have_cursor&&(center-COMPACT.0/2..center+COMPACT.0/2).contains(&pointer.x)
             && (area.1..top+2).contains(&pointer.y);
-        if (hovered&&self.shown)||reveal {self.last_active=now;}
+        if (hovered&&self.shown)||reveal||tools.editing() {self.last_active=now;}
         if options.mode==Mode::Fixed{self.expanded=true;}
-        if options.mode==Mode::Hover&&!self.pinned&&self.shown&&pressed.is_none() {self.expanded=hovered;}
-        let visible=!options.auto_hide||now.duration_since(self.last_active).as_secs()<options.idle_seconds;
+        if options.mode==Mode::Hover&&!self.pinned&&self.shown&&pressed.is_none() {self.expanded=hovered||tools.editing();}
+        let visible=!options.auto_hide||now.duration_since(self.last_active).as_secs()<options.idle_seconds
+            ||(options.water&&tools.water_notice());
         let elapsed=now.duration_since(self.frame_time).as_secs_f64();
         self.frame_time=now;
         if !visible {
@@ -298,13 +327,16 @@ impl Island {
         }
         let mut clock=[0u16;8];
         if options.clock||self.page==Page::Calendar{unsafe{GetLocalTime(clock.as_mut_ptr());}}
+        let water_hour=(self.page==Page::Water&&have_cursor&&height>=160)
+            .then(||history_hour(Point{x:pointer.x-at.x,y:pointer.y-at.y})).flatten();
         let frame=Frame{
             position:[at.x,at.y],size:[width,height],media_revision:media.revision,
             date:[clock[0],clock[1],clock[2],clock[3],clock[4],clock[5]],options,page:self.page,
             hardware_revision:self.hardware.as_ref().map_or(0,|view|view.revision),
+            productivity_revision:tools.revision,task_page:self.task_page,water_hour,
         };
         if self.last_frame.as_ref()==Some(&frame){return true;}
-        if !self.paint(at,width,height,media,clock,options) {
+        if !self.paint(at,width,height,media,clock,options,tools,water_hour) {
             return false;
         }
         self.last_frame=Some(frame);
@@ -331,6 +363,10 @@ impl Island {
         unsafe{SendMessageW(self.hwnd,0x20a,(delta as u16 as usize)<<16,0);}
     }
 
+    pub fn smoke_press(&self,x:i32,y:i32){
+        unsafe{SendMessageW(self.hwnd,0x202,0,x as isize|((y as isize)<<16));}
+    }
+
     pub fn smoke_dot(&self,index:usize,count:usize){
         unsafe{SendMessageW(self.hwnd,0x202,0,389|((dot_y(index,count) as isize)<<16));}
     }
@@ -338,6 +374,9 @@ impl Island {
     pub fn smoke_page(&self,expected:usize)->bool{
         self.smoke_expanded() && match expected{
             1=>self.page==Page::Calendar,
+            3=>self.page==Page::Tools,
+            4=>self.page==Page::Tasks,
+            5=>self.page==Page::Water,
             2=>self.page==Page::Hardware&&self.hardware.as_ref().is_some_and(|view|view.readings.is_some()),
             _=>self.page==Page::Music,
         }
@@ -351,7 +390,7 @@ impl Island {
         self.shown&&!self.expanded&&self.progress==0.
     }
 
-    fn paint(&self,at:Point,width:i32,height:i32,media:&Media,clock:[u16;8],options:Options)->bool {
+    fn paint(&self,at:Point,width:i32,height:i32,media:&Media,clock:[u16;8],options:Options,tools:&productivity::Productivity,water_hour:Option<usize>)->bool {
         unsafe{
             let buffer=self.buffer;
             let background=CreateSolidBrush(CHROMA_KEY);
@@ -370,6 +409,12 @@ impl Island {
                 self.calendar(clock);
             }else if height>=160 && self.page==Page::Hardware{
                 self.hardware_cards();
+            }else if height>=160 && self.page==Page::Tools{
+                self.tools_page(tools);
+            }else if height>=160 && self.page==Page::Tasks{
+                self.tasks_page(tools);
+            }else if height>=160 && self.page==Page::Water{
+                self.water_page(tools,water_hour);
             }else if height>=160 {
                 let title=if media.title.is_empty(){"Nothing playing"}else{&media.title};
                 self.cover(24,21,if media.bitmap!=0{media.bitmap}else{0},56);
@@ -387,14 +432,18 @@ impl Island {
                     let x=113+i as i32*58;
                     self.text(label,Rect(x,136,x+58,177),self.title_font,if timeline.controls[i]{INK}else{0x00605855},true);
                 }
+            }else if options.water && tools.water_notice(){
+                self.text("Water break",Rect(16,0,width-16,42),self.body_font,ACCENT,true);
             }else{
-                let clock=options.clock.then(||format!("{:02}:{:02}",clock[4],clock[5]));
+                let countdown=options.timer.then(||tools.countdown()).flatten();
+                let time_width=if countdown.is_some(){88}else{60};
+                let clock=countdown.or_else(||options.clock.then(||format!("{:02}:{:02}",clock[4],clock[5])));
                 let has_track=!media.title.is_empty()&&!media.title.starts_with("No active");
-                let time_left=if clock.is_some(){width-68}else{width-14};
+                let time_left=if clock.is_some(){width-time_width-8}else{width-14};
                 if has_track{
                     self.cover(13,8,media.bitmap,25);
                     self.text(&media.title,Rect(49,0,time_left,42),self.body_font,INK,false);
-                    if let Some(clock)=clock{self.text(&clock,Rect(width-60,0,width-12,42),self.body_font,INK,true);}
+                    if let Some(clock)=clock{self.text(&clock,Rect(width-time_width,0,width-12,42),self.body_font,INK,true);}
                 }else{
                     self.text(clock.as_deref().unwrap_or("Bars"),Rect(16,0,width-16,42),self.body_font,INK,true);
                 }
@@ -408,6 +457,90 @@ impl Island {
             }
             SelectClipRgn(buffer,0);
             UpdateLayeredWindow(self.hwnd,0,&at,&Point{x:width,y:height},buffer,&Point::default(),CHROMA_KEY,ptr::null(),1)!=0
+        }
+    }
+
+    unsafe fn tools_page(&self,tools:&productivity::Productivity){
+        let elapsed=tools.countdown().unwrap_or_else(||format!("{} min",tools.minutes()));
+        unsafe{
+            self.text("Focus timer",Rect(23,15,155,35),self.small_font,MUTED,false);
+            self.text(&elapsed,Rect(23,40,128,70),self.title_font,INK,false);
+            self.button("Minutes",Rect(131,41,209,69));
+            self.button("Start",Rect(214,41,284,69));
+            self.button("Reset",Rect(290,41,365,69));
+            self.rounded(Rect(23,83,365,171),12,0x00262422);
+            self.text("Quick note",Rect(34,87,257,109),self.body_font,INK,false);
+            self.button("Edit note",Rect(278,89,354,114));
+            let note=if tools.note().trim().is_empty(){"Add a note"}else{tools.note()};
+            let mut note_area=Rect(34,117,351,160);
+            let font=SelectObject(self.buffer,self.small_font);
+            SetTextColor(self.buffer,MUTED);
+            DrawTextW(self.buffer,wide(note).as_ptr(),-1,&mut note_area,0x0810);
+            SelectObject(self.buffer,font);
+            self.text(&tools.status,Rect(24,171,362,188),self.small_font,ACCENT,false);
+        }
+    }
+
+    unsafe fn tasks_page(&self,tools:&productivity::Productivity){
+        let tasks=tools.tasks();
+        let pages=tasks.len().div_ceil(TASKS_PER_PAGE).max(1);
+        let first=self.task_page*TASKS_PER_PAGE;
+        unsafe{
+            self.text("To-do",Rect(23,14,251,41),self.title_font,INK,false);
+            self.button("Add task",Rect(275,15,365,42));
+            if tasks.is_empty(){
+                self.text("No tasks yet",Rect(24,55,366,127),self.body_font,MUTED,true);
+            }
+            for (row,task) in tasks.iter().skip(first).take(TASKS_PER_PAGE).enumerate(){
+                let y=49+row as i32*31;
+                self.rounded(Rect(23,y,365,y+28),8,0x00262422);
+                self.text(if task.done{"[x]"}else{"[ ]"},Rect(31,y,55,y+28),self.body_font,ACCENT,true);
+                self.text(&task.text,Rect(60,y,270,y+28),self.body_font,if task.done{MUTED}else{INK},false);
+                self.button("Remove",Rect(287,y+2,362,y+26));
+            }
+            if pages>1 {
+                self.button("Previous",Rect(23,149,105,175));
+                self.text(&format!("{} / {pages}",self.task_page+1),Rect(112,149,259,175),self.small_font,MUTED,true);
+                self.button("Next",Rect(283,149,365,175));
+            }
+            self.text(&tools.status,Rect(24,175,362,192),self.small_font,ACCENT,false);
+        }
+    }
+
+    unsafe fn water_page(&self,tools:&productivity::Productivity,selected_hour:Option<usize>){
+        let water=tools.water();
+        let total=water.total();
+        let goal=water.goal;
+        let width=(u64::from(total)*342/u64::from(goal)).min(342) as i32;
+        let counts=water.hourly_counts();
+        let hovered=selected_hour.map(|hour|format!("{hour:02}:00    {} ml",u32::from(counts[hour])*water::GLASS_ML));
+        let footer=if !tools.status.is_empty(){tools.status.as_str()}
+            else if tools.water_notice(){"Water break"}
+            else if let Some(detail)=&hovered{detail}
+            else if total>=goal{"Daily goal reached"}
+            else{"Today's intake by hour"};
+        unsafe{
+            self.text("Water reminder",Rect(23,14,365,34),self.body_font,INK,false);
+            self.text(&format!("{total} / {goal} ml today"),Rect(23,35,365,66),self.title_font,INK,false);
+            self.rounded(Rect(23,71,365,76),5,0x0047413d);
+            if width>0 {self.rounded(Rect(23,71,23+width,76),5,ACCENT);}
+            self.button("+ 250 ml",Rect(23,86,104,114));
+            self.button("Undo",Rect(110,86,172,114));
+            self.button(&format!("Goal {goal} ml"),Rect(181,86,365,114));
+            self.button(water.reminder_label(),Rect(23,122,172,148));
+            for (hour,count) in counts.iter().enumerate() {
+                let x=23+(hour as i32*342)/24;
+                let height=(2+i32::from(*count)*4).min(19);
+                self.rounded(Rect(x,169-height,x+10,169),4,if selected_hour==Some(hour){INK}else if *count>0{ACCENT}else{0x0047413d});
+            }
+            self.text(footer,Rect(23,170,365,188),self.small_font,MUTED,false);
+        }
+    }
+
+    unsafe fn button(&self,label:&str,rect:Rect){
+        unsafe{
+            self.rounded(Rect(rect.0,rect.1,rect.2,rect.3),9,0x0036312e);
+            self.text(label,rect,self.small_font,INK,true);
         }
     }
 
@@ -514,6 +647,67 @@ impl Drop for Island {
             for object in [self.bitmap,self.title_font,self.body_font,self.small_font]{DeleteObject(object);}
             DeleteDC(self.buffer);
         }
+    }
+}
+
+const TASKS_PER_PAGE:usize=3;
+
+fn tool_click(point:Point)->Action {
+    let Point{x,y}=point;
+    match (x,y){
+        (131..=209,41..=69)=>Action::Edit(productivity::Edit::Minutes),
+        (214..=284,41..=69)=>Action::StartTimer,
+        (290..=365,41..=69)=>Action::ResetTimer,
+        (278..=354,89..=114)=>Action::Edit(productivity::Edit::Note),
+        (23..=365,40..=175)=>Action::Ignore,
+        _=>Action::Toggle,
+    }
+}
+
+fn task_click(point:Point,page:usize,count:usize)->Action {
+    let Point{x,y}=point;
+    match (x,y) {
+        (275..=365,15..=42)=>Action::Edit(productivity::Edit::Task),
+        (23..=365,49..=141)=>{
+            let index=page*TASKS_PER_PAGE+((y-49)/31) as usize;
+            if index<count{Action::Task(index,x>=287)}else{Action::Ignore}
+        }
+        (23..=105,149..=175)=>Action::TaskPage(-1),
+        (283..=365,149..=175)=>Action::TaskPage(1),
+        (23..=365,43..=175)=>Action::Ignore,
+        _=>Action::Toggle,
+    }
+}
+
+#[test]
+fn routes_productivity_actions() {
+    assert_eq!(history_hour(Point{x:26,y:161}),Some(0));
+    assert_eq!(history_hour(Point{x:355,y:161}),Some(23));
+    assert_eq!(history_hour(Point{x:390,y:161}),None);
+    assert_eq!(tool_click(Point{x:240,y:52}),Action::StartTimer);
+    assert_eq!(tool_click(Point{x:332,y:52}),Action::ResetTimer);
+    assert_eq!(task_click(Point{x:320,y:67},1,6),Action::Task(3,true));
+    assert_eq!(task_click(Point{x:60,y:98},0,6),Action::Task(1,false));
+}
+
+fn history_hour(point:Point)->Option<usize>{
+    let Point{x,y}=point;
+    if !(150..170).contains(&y){return None;}
+    (0..24).find(|hour|{
+        let start=23+(*hour as i32*342)/24;
+        (start..start+10).contains(&x)
+    })
+}
+
+fn water_click(point:Point)->Action {
+    let Point{x,y}=point;
+    match (x,y) {
+        (23..=104,86..=114)=>Action::Water(productivity::WaterChange::Log),
+        (110..=172,86..=114)=>Action::Water(productivity::WaterChange::Undo),
+        (181..=365,86..=114)=>Action::Edit(productivity::Edit::WaterGoal),
+        (23..=172,122..=148)=>Action::Water(productivity::WaterChange::Reminder),
+        (23..=365,35..=175)=>Action::Ignore,
+        _=>Action::Toggle,
     }
 }
 

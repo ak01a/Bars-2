@@ -4,6 +4,8 @@ use std::{sync::{Arc,Mutex},time::{Instant,Duration}};
 mod media;
 mod artwork;
 mod island;
+mod productivity;
+mod water;
 mod catalog;
 mod gallery;
 mod system_widgets;
@@ -41,6 +43,7 @@ unsafe extern "system" {
  fn GetSystemMetrics(n:i32)->i32;
  fn SetLayeredWindowAttributes(w:Handle,key:u32,alpha:u8,flags:u32)->i32;
  fn PeekMessageW(msg:*mut usize,w:Handle,min:u32,max:u32,remove:u32)->i32;
+ fn TranslateMessage(msg:*const usize)->i32;
  fn DispatchMessageW(msg:*const usize)->isize;
  fn IsWindow(w:Handle)->i32;
  fn FillRect(dc:Handle,r:&Rect,b:Handle)->i32;
@@ -125,7 +128,7 @@ fn main(){
  });
  let start=Instant::now();
  unsafe{
- let panel=CreateWindowExW(0,wide("STATIC").as_ptr(),wide("Bars 2  |  Widgets").as_ptr(),0x10ca0000,100,100,970,600,0,0,0,0);
+ let panel=CreateWindowExW(0,wide("STATIC").as_ptr(),wide("Bars 2  |  Widgets").as_ptr(),0x10ca0000,100,100,970,620,0,0,0,0);
  assert_ne!(panel,0);
  let control=|kind:&str,label:&str,x,y,width,style:u32|CreateWindowExW(0,wide(kind).as_ptr(),wide(label).as_ptr(),0x50000000|style,x,y,width,30,panel,0,0,0);
  let status=control("STATIC","Starting audio...",18,16,345,0);
@@ -197,6 +200,9 @@ fn main(){
      island_options.auto_hide=false;
      island_options.calendar=true;
      island_options.hardware=true;
+     island_options.timer=true;
+     island_options.tasks=true;
+     island_options.water=true;
  }
  let island_toggle=control("BUTTON","Dynamic Island",18,437,156,3);
  let island_clock=control("BUTTON","Show clock",175,437,120,3);
@@ -208,14 +214,18 @@ fn main(){
  }
  let island_calendar=control("BUTTON","Calendar page",18,509,157,3);
  let island_hardware=control("BUTTON","Hardware page",175,509,154,3);
+ let island_timer=control("BUTTON","Timer and notes",18,535,152,3);
+ let island_tasks=control("BUTTON","To-do page",175,535,127,3);
+ let island_water=control("BUTTON","Water page",310,535,92,3);
  let update_island_controls=|options:island::Options|{
-     for (handle,on) in [(island_toggle,options.enabled),(island_clock,options.clock),(island_auto,options.auto_hide),(island_calendar,options.calendar),(island_hardware,options.hardware)]{
+     for (handle,on) in [(island_toggle,options.enabled),(island_clock,options.clock),(island_auto,options.auto_hide),(island_calendar,options.calendar),(island_hardware,options.hardware),(island_timer,options.timer),(island_tasks,options.tasks),(island_water,options.water)]{
          SendMessageW(handle,0xf1,on as usize,0);
      }
      SendMessageW(island_mode,0x14e,options.mode.index(),0);
  };
  update_island_controls(island_options);
  let mut island=None;
+ let mut island_tools=productivity::Productivity::load((!smoke).then(||path.with_file_name("productivity.json")));
  let mut island_media=island::Media::default();
  let mut island_failed=false;
  let mut island_smoke_stage=0;
@@ -273,8 +283,8 @@ fn main(){
  let mut msg=[0usize;8];
  let mut levels=[0f32;N];
  while IsWindow(w)!=0{
- while PeekMessageW(msg.as_mut_ptr(),0,0,0,1)!=0{DispatchMessageW(msg.as_ptr());}
- if IsWindow(panel)==0 || (smoke&&start.elapsed().as_secs()>=4){break}
+ while PeekMessageW(msg.as_mut_ptr(),0,0,0,1)!=0{TranslateMessage(msg.as_ptr());DispatchMessageW(msg.as_ptr());}
+ if IsWindow(panel)==0 || (smoke&&start.elapsed().as_secs()>=8){break}
  let (data,at,count,wave)=*shared.lock().unwrap();
  for (i,button) in buttons.iter().chain(player_buttons.iter()).enumerate(){
  if checked(*button){
@@ -369,6 +379,9 @@ fn main(){
      idle_seconds:island_options.idle_seconds,
      calendar:checked(island_calendar),
      hardware:checked(island_hardware),
+     timer:checked(island_timer),
+     tasks:checked(island_tasks),
+     water:checked(island_water),
  };
  if new_island_options!=island_options{
      island_options=new_island_options;
@@ -377,6 +390,7 @@ fn main(){
          SetWindowTextW(result,wide("Could not save island preferences").as_ptr());
      }
  }
+ island_tools.tick(Instant::now(),smoke,island_options.enabled&&island_options.water);
  if island_options.enabled {
      if !island_failed {
          let window=island.get_or_insert_with(island::Island::open);
@@ -387,10 +401,10 @@ fn main(){
                  island_smoke_stage=1;
              }
              let mut display_options=island_options;
-             if smoke && island_smoke_stage>=6 {
+             if smoke && island_smoke_stage>=19 {
                  display_options.auto_hide=true;
              }
-             let drawn=window.tick(display_options,&island_media,&commands,smoke);
+             let drawn=window.tick(display_options,&island_media,&commands,&mut island_tools,smoke);
              if smoke{
                  match island_smoke_stage {
                      1 if elapsed>1100=>{
@@ -400,7 +414,7 @@ fn main(){
                      }
                      2 if elapsed>1350=>{
                          assert!(window.smoke_page(1));
-                         window.smoke_dot(2,3);
+                         window.smoke_dot(2,6);
                          island_smoke_stage=3;
                      }
                      3 if elapsed>1650=>{
@@ -408,19 +422,86 @@ fn main(){
                          window.smoke_wheel(-120);
                          island_smoke_stage=4;
                      }
-                     4 if elapsed>1900=>{
-                         assert!(window.smoke_page(0));
-                         window.smoke_click();
+                     4 if elapsed>1875=>{
+                         assert!(window.smoke_page(3));
+                         window.smoke_press(241,52);
                          island_smoke_stage=5;
                      }
-                     5 if elapsed>2400=>{
-                         assert!(window.smoke_compact());
-                         window.smoke_expire();
+                     5 if elapsed>2100=>{
+                         assert!(island_tools.countdown().is_some());
+                         window.smoke_press(318,101);
                          island_smoke_stage=6;
                      }
-                     6=>{
-                         assert!(window.smoke_hidden());
+                     6 if elapsed>2375=>{
+                         assert!(island_tools.editing());
+                         island_tools.smoke_save("Finish the mix");
+                         window.smoke_dot(4,6);
                          island_smoke_stage=7;
+                     }
+                     7 if elapsed>2650=>{
+                         assert_eq!(island_tools.note(),"Finish the mix");
+                         assert!(window.smoke_page(4));
+                         window.smoke_press(319,28);
+                         island_smoke_stage=8;
+                     }
+                     8 if elapsed>2900=>{
+                         assert!(island_tools.editing());
+                         island_tools.smoke_save("Check vocals");
+                         island_smoke_stage=9;
+                     }
+                     9 if elapsed>3150=>{
+                         assert_eq!(island_tools.tasks()[0].text,"Check vocals");
+                         window.smoke_press(90,61);
+                         island_smoke_stage=10;
+                     }
+                     10 if elapsed>3400=>{
+                         assert!(island_tools.tasks()[0].done);
+                         window.smoke_press(320,61);
+                         island_smoke_stage=11;
+                     }
+                     11 if elapsed>3650=>{
+                         assert!(island_tools.tasks().is_empty());
+                         window.smoke_wheel(-120);
+                         island_smoke_stage=12;
+                     }
+                     12 if elapsed>3900=>{
+                         assert!(window.smoke_page(5));
+                         window.smoke_press(63,100);
+                         island_smoke_stage=13;
+                     }
+                     13 if elapsed>4150=>{
+                         assert_eq!(island_tools.water().total(),250);
+                         window.smoke_press(255,100);
+                         island_smoke_stage=14;
+                     }
+                     14 if elapsed>4400=>{
+                         assert!(island_tools.editing());
+                         island_tools.smoke_save("1750");
+                         window.smoke_press(97,135);
+                         island_smoke_stage=15;
+                     }
+                     15 if elapsed>4650=>{
+                         assert_eq!(island_tools.water().goal,1750);
+                         assert_eq!(island_tools.water().reminder_minutes(),30);
+                         window.smoke_press(143,100);
+                         island_smoke_stage=16;
+                     }
+                     16 if elapsed>4900=>{
+                         assert_eq!(island_tools.water().total(),0);
+                         window.smoke_click();
+                         island_smoke_stage=17;
+                     }
+                     17 if elapsed>5350=>{
+                         assert!(window.smoke_compact());
+                         island_smoke_stage=18;
+                     }
+                     18=>{
+                         window.smoke_expire();
+                         island_smoke_stage=19;
+                     }
+                     19=>{
+                         assert!(window.smoke_hidden());
+                         island_smoke_stage=20;
                      }
                      _=>{}
                  }
@@ -434,6 +515,7 @@ fn main(){
      }
  }else{
      island=None;
+     island_tools.close_editor();
  }
  gallery.update([toggles[0],toggles[1],toggles[2],toggles[3],clock_toggle,toggles[4],toggles[5],toggles[6],toggles[7]]);
  let selected=SendMessageW(zone_picker,0x147,0,0);
@@ -589,7 +671,7 @@ fn main(){
  DeleteObject(bmp);DeleteDC(back);ReleaseDC(w,dc);
  for b in brushes{DeleteObject(b);}
  if smoke{std::fs::write("modes.txt",visited.to_string()).unwrap();}
- if smoke{assert_eq!(island_smoke_stage,7);}
+ if smoke{assert_eq!(island_smoke_stage,20);}
  drop(island);
  let previous=SendMessageW(cover,0x172,0,0);
  if previous!=0&&previous!=cover_bitmap{DeleteObject(previous);}
@@ -613,6 +695,7 @@ mod tests{
  #[test]fn tone(){let pcm:[f32;1024]=std::array::from_fn(|i|(std::f32::consts::TAU*1000.*i as f32/48000.).sin()*0.1);
  let b=bands(&pcm,48000.);assert!(b[25]>b[0]&&b[25]>b[47]);}
 }
+
 
 
 
